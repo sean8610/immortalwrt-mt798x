@@ -1,0 +1,112 @@
+name: Build GL-MT3000 (OpenClash + ZeroTier)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: 拉取当前仓库源码
+        uses: actions/checkout@v4
+
+      - name: 清理磁盘空间（防止编译爆盘）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: 安装编译依赖环境
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler flex gawk gettext gcc-multilib g++-multilib \
+            git genisoimage gperf haveged help2man intltool libc6-dev-i386 \
+            lib32gcc-s1 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool llvm lrzsz \
+            msmtp ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
+            wget xmlto xxd zlib1g-dev
+          sudo apt-get clean
+
+      - name: 添加第三方插件源码（OpenClash）
+        run: |
+          git clone --depth=1 https://github.com/vernesong/OpenClash.git /tmp/OpenClash
+          mv /tmp/OpenClash/luci-app-openclash package/luci-app-openclash
+          rm -rf /tmp/OpenClash
+
+      - name: 更新并安装软件源 (feeds)
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 配置 GL-MT3000 硬件与插件
+        run: |
+          # 1. 复制仓库自带的 MT7981 基础配置（已含闭源无线驱动、HNAT 等）
+          cp -f defconfig/mt7981-ax3000.config .config
+
+          # 2. 只保留 GL-MT3000 单机型，并清掉旧的 dnsmasq 避免冲突
+          sed -i '/^CONFIG_TARGET_MULTI_PROFILE=/d' .config
+          sed -i '/^CONFIG_TARGET_DEVICE_/d' .config
+          sed -i '/^CONFIG_TARGET_mediatek_mt7981_DEVICE_/d' .config
+          sed -i '/^CONFIG_PACKAGE_dnsmasq=/d' .config
+
+          # 3. 写入 GL-MT3000 + OpenClash + ZeroTier 配置
+          cat << 'EOF' >> .config
+          # --- 硬件平台与机型 (GL-MT3000) ---
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_mt7981=y
+          CONFIG_TARGET_mediatek_mt7981_DEVICE_glinet_gl-mt3000=y
+
+          # --- 解决冲突：用 dnsmasq-full 替换默认 dnsmasq ---
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+
+          # --- OpenClash 及 openwrt-21.02 (iptables/Firewall3) 所需依赖 ---
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_bash=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_ruby=y
+          CONFIG_PACKAGE_ruby-yaml=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_unzip=y
+          CONFIG_PACKAGE_iptables-mod-tproxy=y
+          CONFIG_PACKAGE_iptables-mod-extra=y
+          CONFIG_PACKAGE_ipset=y
+          CONFIG_PACKAGE_kmod-ipt-nat=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_luci-compat=y
+
+          # --- ZeroTier ---
+          CONFIG_PACKAGE_zerotier=y
+          CONFIG_PACKAGE_luci-app-zerotier=y
+          EOF
+
+          # 4. 生成完整依赖并做快速校验（避免配错白等一小时）
+          make defconfig
+          grep -E "TARGET_.*mt3000=y" .config || (echo "错误：未找到 glinet_gl-mt3000 机型配置，请检查 target/linux/mediatek/image/mt7981.mk" && exit 1)
+          grep -E "CONFIG_PACKAGE_luci-app-(openclash|zerotier)=y" .config || echo "警告：请检查 openclash 或 zerotier 是否成功选中"
+
+      - name: 下载源码包
+        run: |
+          make download -j8
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 开始编译固件
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: 上传编译好的固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-GL-MT3000
+          path: |
+            bin/targets/mediatek/mt7981/*
+            !bin/targets/mediatek/mt7981/packages
